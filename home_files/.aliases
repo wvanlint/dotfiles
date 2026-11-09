@@ -8,6 +8,8 @@ if [[ "$OSTYPE" == "darwin"* ]]; then
 fi
 
 alias pix='pi-sandbox'
+alias prune='git-prune'
+alias wt='git-wt'
 
 # Anonymize timezones.
 alias git='GIT_AUTHOR_DATE=$(date +"%Y-%m-%dT00:00:00Z") GIT_COMMITTER_DATE=$(date +"%Y-%m-%dT00:00:00Z") git'

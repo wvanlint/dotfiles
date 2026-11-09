@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'HELP'
+Usage: git-prune [-wt] -b [-r | --remote] [-s | --select]
+       git-prune -wt [-s | --select]
+       git-prune -r -s
+
+-wt          Remove the current linked worktree.
+-b           Delete the current local branch using git branch -d.
+-wt -b       Remove the worktree, then delete its checked-out branch.
+-r, --remote With -b, also delete each branch's configured upstream branch.
+             Without -b, requires -s and deletes only selected remote branches.
+-s, --select Choose worktrees (with -wt), local branches (with -b), or remote
+             branches (with -r alone) using fzf. Press Tab to select multiple
+             targets, Enter to confirm.
+-h, --help   Show this help.
+
+Remote-only selection queries all configured remotes for their branches.
+With -b -r, a remote upstream is required for every selected branch. Local
+removal runs first; a failed remote push leaves local deletions in place.
+Remote deletion uses git push --delete and is not a merge-safety check.
+Multiple targets run sequentially;
+the first failure stops processing (earlier deletions are not rolled back).
+The main worktree cannot be removed. Dirty or locked worktrees are never
+force-removed. Detached worktrees cannot be used with -wt -b.
+Branch-only deletion detaches any checkout of that branch, preserving its
+files and commits. Git's normal -d merge checks apply against the upstream,
+or HEAD of that checkout if no upstream exists. If deletion fails, the
+checkout is restored to its branch. Combined deletion runs branch -d from
+the main checkout; if it fails, the branch remains but the worktree is gone.
+Removing your current worktree leaves your shell in a deleted directory;
+cd to an existing directory afterwards.
+HELP
+}
+
+die() { printf 'git-prune: %s\n' "$*" >&2; exit 1; }
+
+# Options and target arrays live in main's scope; helpers populate them.
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -wt) remove_worktree=true ;;
+      -b) remove_branch=true ;;
+      -r|--remote) remove_remote=true ;;
+      -s|--select) select_target=true ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "Unknown argument: $1" ;;
+    esac
+    shift
+  done
+  [[ $remove_worktree == true || $remove_branch == true || $remove_remote == true ]] || die 'Specify -wt, -b, or -r -s'
+  if [[ $remove_remote == true && $remove_branch == false ]]; then
+    [[ $select_target == true && $remove_worktree == false ]] || die '-r requires -b, or -s without -wt'
+  fi
+}
+
+load_worktrees() {
+  local field
+  # NUL-delimited porcelain preserves spaces, tabs, and newlines in paths.
+  while IFS= read -r -d '' field; do
+    case $field in
+      worktree\ *) paths+=("${field#worktree }"); branches+=("") ;;
+      branch\ refs/heads/*) branches[${#paths[@]}-1]=${field#branch refs/heads/} ;;
+    esac
+  done < <(git -C "$repo" worktree list --porcelain -z)
+  [[ ${#paths[@]} -gt 0 ]] || die 'No registered worktrees found'
+  main_repo=${paths[0]}
+}
+
+select_worktrees() {
+  local i row selected index
+  local rows=()
+  # Use an index for lookup and shell-escaped paths for display.
+  for ((i=1; i<${#paths[@]}; i++)); do
+    [[ $remove_branch == false || -n ${branches[i]} ]] || continue
+    printf -v row '%s\t%q [%s]' "$i" "${paths[i]}" "${branches[i]:-(detached)}"
+    rows+=("$row")
+  done
+  [[ ${#rows[@]} -gt 0 ]] || die 'No eligible linked worktrees'
+  selected=$(printf '%s\n' "${rows[@]}" | fzf --multi --delimiter=$'\t' --with-nth=2.. --prompt='Remove worktrees> ') || exit 0
+  [[ -n $selected ]] || exit 0
+  while IFS= read -r row; do
+    index=${row%%$'\t'*}
+    [[ $index =~ ^[0-9]+$ && $index -gt 0 && $index -lt ${#paths[@]} ]] || die 'Invalid selection'
+    target_worktrees+=("${paths[index]}")
+    target_branches+=("${branches[index]}")
+  done <<< "$selected"
+}
+
+select_local_branches() {
+  local selected branch
+  selected=$(git -C "$repo" for-each-ref --format='%(refname:strip=2)' refs/heads/ | fzf --multi --prompt='Delete branches> ') || exit 0
+  [[ -n $selected ]] || exit 0
+  while IFS= read -r branch; do
+    target_worktrees+=("$repo")
+    target_branches+=("$branch")
+  done <<< "$selected"
+}
+
+select_remote_branches() {
+  local remotes remote listing oid ref row selected index
+  local remote_names=() remote_refs=() rows=()
+  # Query actual server branches, not stale tracking refs.
+  remotes=$(git -C "$repo" remote)
+  while IFS= read -r remote; do
+    [[ -n $remote ]] || continue
+    listing=$(git -C "$repo" ls-remote --heads -- "$remote") || die "Cannot list branches on '$remote'"
+    while IFS=$'\t' read -r oid ref; do
+      [[ $ref == refs/heads/* ]] || continue
+      printf -v row '%s\t%s/%s' "${#rows[@]}" "$remote" "${ref#refs/heads/}"
+      rows+=("$row")
+      remote_names+=("$remote")
+      remote_refs+=("$ref")
+    done <<< "$listing"
+  done <<< "$remotes"
+  [[ ${#rows[@]} -gt 0 ]] || die 'No remote branches found'
+  selected=$(printf '%s\n' "${rows[@]}" | fzf --multi --delimiter=$'\t' --with-nth=2.. --prompt='Delete remote branches> ') || exit 0
+  [[ -n $selected ]] || exit 0
+  while IFS= read -r row; do
+    index=${row%%$'\t'*}
+    [[ $index =~ ^[0-9]+$ && $index -lt ${#rows[@]} ]] || die 'Invalid selection'
+    target_remotes+=("${remote_names[index]}")
+    target_remote_refs+=("${remote_refs[index]}")
+  done <<< "$selected"
+}
+
+resolve_upstreams() {
+  local branch remote ref
+  # Capture and validate every upstream before deleting branches/configuration.
+  for branch in "${target_branches[@]}"; do
+    [[ -n $branch ]] || die 'HEAD is detached; there is no upstream branch'
+    remote=$(git -C "$repo" for-each-ref --format='%(upstream:remotename)' -- "refs/heads/$branch")
+    ref=$(git -C "$repo" for-each-ref --format='%(upstream:remoteref)' -- "refs/heads/$branch")
+    [[ -n $remote && $remote != . && $ref == refs/heads/* ]] || die "Branch '$branch' has no remote upstream"
+    target_remotes+=("$remote")
+    target_remote_refs+=("$ref")
+  done
+}
+
+delete_worktree() {
+  local worktree=$1
+  [[ $worktree != "$main_repo" ]] || die 'Cannot remove the main worktree'
+  # Leave the directory before removing it; use the surviving main repository.
+  cd "$main_repo"
+  git worktree remove -- "$worktree"
+}
+
+delete_local_branch() {
+  local branch=$1 checkout= i
+  [[ -n $branch ]] || die 'HEAD is detached; there is no current branch'
+  for ((i=0; i<${#paths[@]}; i++)); do
+    if [[ ${branches[i]} == "$branch" ]]; then
+      [[ -z $checkout ]] || die 'Branch is checked out in multiple worktrees'
+      checkout=${paths[i]}
+    fi
+  done
+  if [[ -n $checkout ]]; then
+    git -C "$checkout" switch --detach
+    if ! git -C "$checkout" branch -d -- "$branch"; then
+      git -C "$checkout" switch -- "$branch" || die "Deletion failed; could not restore checkout of '$branch'"
+      die "Branch '$branch' was not deleted"
+    fi
+  else
+    git -C "$repo" branch -d -- "$branch"
+  fi
+}
+
+delete_worktree_and_branch() {
+  local worktree=$1 branch=$2
+  [[ -n $branch ]] || die 'Worktree has detached HEAD; use -wt without -b'
+  delete_worktree "$worktree"
+  git -C "$main_repo" branch -d -- "$branch" || die "Worktree removed, but branch '$branch' was not deleted"
+}
+
+delete_remote_branch() {
+  local directory=$1 remote=$2 ref=$3
+  git -C "$directory" push --delete -- "$remote" "$ref"
+}
+
+execute_local_targets() {
+  local target
+  for ((target=0; target<${#target_worktrees[@]}; target++)); do
+    if [[ $remove_worktree == true && $remove_branch == true ]]; then
+      delete_worktree_and_branch "${target_worktrees[target]}" "${target_branches[target]}"
+    elif [[ $remove_worktree == true ]]; then
+      delete_worktree "${target_worktrees[target]}"
+    else
+      delete_local_branch "${target_branches[target]}"
+    fi
+    if [[ $remove_remote == true ]]; then
+      delete_remote_branch "$main_repo" "${target_remotes[target]}" "${target_remote_refs[target]}" || die 'Local deletion succeeded, but upstream deletion failed'
+    fi
+  done
+}
+
+main() {
+  local remove_worktree=false remove_branch=false remove_remote=false select_target=false
+  local repo main_repo branch target
+  local paths=() branches=() target_worktrees=() target_branches=()
+  local target_remotes=() target_remote_refs=()
+
+  parse_args "$@"
+  repo=$(git rev-parse --show-toplevel) || die 'Run inside a Git worktree'
+  repo=$(cd "$repo" && pwd -P)
+  if [[ $select_target == true ]]; then
+    command -v fzf >/dev/null || die 'fzf is required for --select'
+  fi
+
+  if [[ $remove_remote == true && $remove_branch == false ]]; then
+    select_remote_branches
+    for ((target=0; target<${#target_remotes[@]}; target++)); do
+      delete_remote_branch "$repo" "${target_remotes[target]}" "${target_remote_refs[target]}"
+    done
+    return 0
+  fi
+
+  load_worktrees
+  if [[ $select_target == false ]]; then
+    branch=$(git -C "$repo" symbolic-ref --quiet --short HEAD || true)
+    target_worktrees=("$repo")
+    target_branches=("$branch")
+  elif [[ $remove_worktree == true ]]; then
+    select_worktrees
+  else
+    select_local_branches
+  fi
+  if [[ $remove_remote == true ]]; then
+    resolve_upstreams
+  fi
+  execute_local_targets
+}
+
+main "$@"

@@ -4,10 +4,13 @@ set -euo pipefail
 # Describe the command and report failures consistently.
 usage() {
   cat <<'HELP'
-Usage: wt REPOSITORY [-b | --detach] [--no-fetch] [--path] NAME [COMMIT]
+Usage: git-wt REPOSITORY [-b | --detach] [--no-fetch] [--path] NAME [COMMIT]
 
 Create/reuse MAIN_REPO/.worktrees/NAME, even from a linked worktree.
-REPOSITORY must be a local repository path. NAME is a single directory name.
+REPOSITORY must be a local repository path. NAME may contain slash-separated
+components, such as feature/login. Absolute paths and traversal are rejected.
+Flags may appear before, between, or after REPOSITORY NAME [COMMIT].
+Use -- to stop flag parsing.
 
 -b           Create branch NAME, starting at COMMIT (default: origin/main).
 --detach, -d Create a detached HEAD at COMMIT (default: origin/main).
@@ -27,14 +30,9 @@ Uncached remote refs must include a configured remote name.
 Other git-worktree flags are not supported.
 HELP
 }
-die() { printf 'wt: %s\n' "$*" >&2; exit 1; }
+die() { printf 'git-wt: %s\n' "$*" >&2; exit 1; }
 
 # Parse the repository, worktree options and positional arguments.
-[[ ${1:-} != --help && ${1:-} != -h ]] || { usage; exit 0; }
-[[ $# -ge 2 ]] || { usage >&2; exit 2; }
-repo=$(cd "$1" && pwd -P) || die "Repository directory does not exist: $1"
-shift
-git -C "$repo" rev-parse --git-dir >/dev/null || die "Not a Git repository: $repo"
 branch=
 create=false
 detached=false
@@ -47,15 +45,18 @@ while [[ $# -gt 0 ]]; do
     --detach|-d) detached=true; shift ;;
     --path) path_only=true; shift ;;
     --no-fetch) fetch=false; shift ;;
+    --help|-h) usage; exit 0 ;;
     --) shift; positional+=("$@"); break ;;
     -*) die "Unsupported option: $1" ;;
     *) positional+=("$1"); shift ;;
   esac
 done
-[[ ${#positional[@]} -ge 1 && ${#positional[@]} -le 2 ]] || die 'Expected NAME [COMMIT]'
+[[ ${#positional[@]} -ge 2 && ${#positional[@]} -le 3 ]] || die 'Expected REPOSITORY NAME [COMMIT]'
 [[ $create == false || $detached == false ]] || die '-b and --detach cannot be combined'
-name=${positional[0]}
-[[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && $name != *..* ]] || die 'NAME must be a single directory name using letters, digits, dots, hyphens or underscores, starting with a letter or digit'
+repo=$(cd "${positional[0]}" && pwd -P) || die "Repository directory does not exist: ${positional[0]}"
+git -C "$repo" rev-parse --git-dir >/dev/null || die "Not a Git repository: $repo"
+name=${positional[1]}
+[[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*(/[a-zA-Z0-9][a-zA-Z0-9._-]*)*$ && $name != *..* ]] || die 'NAME must contain slash-separated components using letters, digits, dots, hyphens or underscores, each starting with a letter or digit; double dots are not allowed'
 
 # Keep all task directories under the main checkout, even from linked worktrees.
 root=
@@ -65,9 +66,15 @@ done < <(git -C "$repo" worktree list --porcelain -z)
 [[ -d $root && $(git -C "$root" rev-parse --is-bare-repository) == false ]] || die 'A non-bare main checkout is required'
 root=$(cd "$root" && pwd -P)
 directory="$root/.worktrees/$name"
+# Do not allow existing symlink components to redirect nested destinations.
+ancestor=$directory
+while [[ $ancestor != "$root" ]]; do
+  [[ ! -L $ancestor ]] || die "Worktree path contains a symlink: $ancestor"
+  ancestor=${ancestor%/*}
+done
 
 # Ask Git to resolve existing refs before considering an uncached remote name.
-commit=${positional[1]:-refs/remotes/origin/main}
+commit=${positional[2]:-refs/remotes/origin/main}
 base_ref=${commit%%[~^]*}
 revision_suffix=${commit#"$base_ref"}
 resolved_ref=
