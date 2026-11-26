@@ -31,21 +31,19 @@ bindkey -vrp '^['
 bindkey -v '^?' backward-delete-char
 
 # Mode-aware cursor
-if [[ -n $TMUX || -n $HERDR_PANE_ID ]]; then
-  autoload -Uz add-zle-hook-widget
-  vi-mode-cursor() {
-    case $KEYMAP in
-      vicmd) printf '\e[2 q' ;;
-      *) printf '\e[6 q' ;;
-    esac
-  }
-  reset-vi-mode-cursor() {
-    printf '\e[0 q'
-  }
-  add-zle-hook-widget line-init vi-mode-cursor
-  add-zle-hook-widget keymap-select vi-mode-cursor
-  add-zle-hook-widget line-finish reset-vi-mode-cursor
-fi
+autoload -Uz add-zle-hook-widget
+vi-mode-cursor() {
+  case $KEYMAP in
+    vicmd) printf '\e[2 q' ;;
+    *) printf '\e[6 q' ;;
+  esac
+}
+reset-vi-mode-cursor() {
+  printf '\e[0 q'
+}
+add-zle-hook-widget line-init vi-mode-cursor
+add-zle-hook-widget keymap-select vi-mode-cursor
+add-zle-hook-widget line-finish reset-vi-mode-cursor
 
 fzf-history-widget() {
   local selected=$(fc -rln 1 | fzf --query=$BUFFER --height=30% --reverse --tiebreak=index)
