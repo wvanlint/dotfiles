@@ -1,10 +1,10 @@
 {
-  "lastChangelogVersion": "1.4.0",
+  "lastChangelogVersion": "1.6.1",
   "theme": "dark",
   "tuiMode": "regular",
   "showHardwareCursor": true,
-  "defaultProvider": "openai-codex",
-  "defaultModel": "gpt-6-astra",
+  "defaultProvider": "openai",
+  "defaultModel": "gpt-6.2-astra",
   "packages": [],
   "defaultThinkingLevel": "medium"
 }
